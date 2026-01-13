@@ -1,0 +1,279 @@
+---
+title: "EDA y cambios previos"
+author: "Marcos Sánchez López"
+date: "2026-01-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r Pequeños cambios y EDA mínimo}
+
+# Librerías
+library(dplyr)
+library(stringr)
+library(readr)
+library(tidyr)
+df_mod <- read_csv("post_pandemic_remote_work_health_impact_2025_modified.csv")
+
+# Comprobación de valores imposibles o extremos para ver que hacer con ellos.
+summary(df_mod$Age)
+summary(df_mod$Hours_Per_Week)
+summary(df_mod$Work_Life_Balance_Score)
+summary(df_mod$Social_Isolation_Score)
+
+# Cardinalidad de categorías para ver niveles y decidir si usamos giltro global o agrupado.
+sapply(df_mod %>% select(Gender, Region, Industry, Industry_Group, Job_Role), n_distinct)
+
+# Missing values
+colSums(is.na(df_mod))
+
+# Distribuciones.
+summary(df_mod$wellbeing_index)
+summary(df_mod$physical_issue_count)
+table(df_mod$Burnout_Level)
+table(df_mod$Work_Arrangement)
+```
+
+Vemos que no hay valores imposibles, ni missing values, así como una breve apreciación de la distribución de los datos en las variables que nos interesan.
+
+```{r Ajustes para nuestras métricas}
+# Cambios en Salary_mid para quitar símbolos, si el rango es abierto como por ejemplo 150k+ quitamos el límite 
+# inferior como proxy, si es 40-60k usamos punto medio.
+# Por otro lado, agrupamos salarios en "low" para salarios menos a 60, medium para 60<X<100. y high para salarios
+# de 100 o más.
+df_mod <- df_mod %>%
+  mutate(Salary_clean = str_replace_all(Salary_Range, "[,$]", ""),
+         Salary_mid = case_when(
+      str_detect(Salary_clean, "\\+") ~
+        as.numeric(str_extract(Salary_clean, "\\d+")) * 1.0, 
+      TRUE ~ {
+        low  <- as.numeric(str_extract(Salary_clean, "^\\d+"))
+        high <- as.numeric(str_extract(Salary_clean, "(?<=-).*?(?=K)"))
+        (low + high) / 2
+      }
+    ),
+    Salary_Group = case_when(
+      Salary_mid < 60  ~ "Low",
+      Salary_mid < 100 ~ "Medium",
+      TRUE ~ "High"
+    )
+  ) %>%
+
+  select(-Salary_clean)
+```
+
+De esta forma podemos clasificar de forma más visual los salarios.
+
+```{r Ajustes y csvs 1}
+# Burnout por modalidad (en principio queremos hacer barras apìladas con esto)
+burnout_by_modality <- df_mod %>%
+  count(Work_Arrangement, Burnout_Level) %>%
+  group_by(Work_Arrangement) %>%
+  mutate(pct = round(n / sum(n), 2)) %>%
+  select(Work_Arrangement, Burnout_Level, pct) %>%
+  pivot_wider(
+    names_from = Burnout_Level,
+    values_from = pct
+  )
+
+write_csv(burnout_by_modality, "burnout_by_modality.csv")
+
+# Heatmap (mapa de calor) de región x industria (bienestar, burnout, físico)
+region_industry_health <- df_mod %>%
+  group_by(Region, Industry_Group) %>%
+  summarise(
+    mean_wellbeing = mean(wellbeing_index, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = Industry_Group,
+    values_from = mean_wellbeing
+  )
+
+write_csv(region_industry_health, "region_industry_health.csv")
+```
+
+```{r Ajustes y csvs 2}
+# Issues físicos "long, para permitir rankings y comparativas por modalidad/sector/región.
+# Partimos del df_mod ya creado previamente
+
+physical_issues_long <- df_mod %>%
+  # Nos quedamos solo con personas que reportan algún problema físico.
+  filter(
+    !is.na(Physical_Health_Issues),
+    str_trim(Physical_Health_Issues) != "",
+    Physical_Health_Issues != "None"
+  ) %>%
+  
+  # Separamos los problemas físicos múltiples en filas.
+  separate_rows(Physical_Health_Issues, sep = ";") %>%
+  mutate(
+    Physical_Health_Issues = str_trim(Physical_Health_Issues)
+  ) %>%
+  
+  # Creamos tramos de horas trabajadas por semana
+  mutate(
+    hours_bin = cut(
+      Hours_Per_Week,
+      breaks = c(-Inf, 20, 30, 40, 50, 60, Inf),
+      labels = c("≤20", "21–30", "31–40", "41–50", "51–60", "60+"),
+      right = TRUE
+    )
+  ) %>%
+  
+  # Recuento de apariciones del problema físico por grupo
+  group_by(Physical_Health_Issues, hours_bin, Work_Arrangement) %>%
+  summarise(
+     n_issue = n(),
+    .groups = "drop"
+  ) %>%
+  
+  # Cálculo de proporciones dentro de cada grupo horario + modalidad
+  group_by(hours_bin, Work_Arrangement) %>%
+  mutate(total_group = sum(n_issue), issue_pct = n_issue / total_group) %>% ungroup()
+
+write_csv(
+  physical_issues_long,
+  "physical_issues_long.csv"
+)
+
+# Ahora hacemos rango por modalidad de trabajo.
+library(ggplot2)
+library(dplyr)
+library(forcats)
+library(scales)
+rank_issues_modality <- physical_issues_long %>%
+  group_by(Work_Arrangement, Physical_Health_Issues) %>%
+  summarise(
+    n = sum(n_issue),
+    .groups = "drop"
+  ) %>%
+  group_by(Work_Arrangement) %>%
+  mutate(
+    pct = n / sum(n),
+    label = paste0(n, " (", scales::percent(pct, accuracy = 1), ")")
+  ) %>%
+  ungroup()
+write_csv(rank_issues_modality, "rank_issues_modality.csv")
+
+# y por jornada laboral
+rank_issues_hours <- physical_issues_long %>%
+  group_by(hours_bin, Physical_Health_Issues) %>%
+  summarise(
+    n = sum(n_issue),
+    .groups = "drop"
+  ) %>%
+  group_by(hours_bin) %>%
+  mutate(
+    pct = n / sum(n),
+    label = paste0(n, " (", percent(pct, accuracy = 1), ")")
+  ) %>%
+  ungroup()
+write_csv(rank_issues_hours, "rank_issues_hours.csv")
+```
+
+
+```{r Ajustes y csvs 3}
+# Burnout medio por estado de salud mental.
+burnout_mental_health_summary <- df_mod %>%
+  group_by(Mental_Health_Status) %>%
+  summarise(
+    mean_burnout = mean(burnout_score, na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(mean_burnout))
+
+write_csv(
+  burnout_mental_health_summary,
+  "burnout_mental_health_summary.csv"
+)
+```
+
+```{r más csvs 4}
+# Balance trabajo-vida + salario.
+work_life_balance_salary_modality <- df_mod %>%
+  group_by(Salary_Group, Work_Arrangement) %>%
+  summarise(
+    mean_work_life = mean(Work_Life_Balance_Score, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = Work_Arrangement,
+    values_from = mean_work_life
+  )
+
+write_csv(work_life_balance_salary_modality, "work_life_balance_salary_modality.csv")
+
+# Relación de horas vs bienestar, segmentado por modalidad.
+hours_binned <- df_mod %>%
+  mutate(
+    hours_bin = cut(
+      Hours_Per_Week,
+      breaks = c(-Inf, 20, 30, 40, 50, 60, Inf),
+      labels = c("≤20", "21–30", "31–40", "41–50", "51–60", "60+")
+    )
+  ) %>%
+  group_by(hours_bin, Work_Arrangement) %>%
+  summarise(
+    mean_wellbeing = mean(wellbeing_index, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = Work_Arrangement,
+    values_from = mean_wellbeing
+  )
+
+write_csv(hours_binned, "hours_binned_summary.csv")
+```
+
+```{r más csvs 5}
+library(dplyr)
+library(stringr)
+library(readr)
+library(tidyr)
+# Aislamiento social por modalidad de trabajo
+isolation_by_work_arrangement <- df_mod %>%
+  group_by(Work_Arrangement) %>%
+  summarise(
+    mean_isolation = mean(Social_Isolation_Score, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = Work_Arrangement,
+    values_from = mean_isolation
+  )
+
+write_csv(isolation_by_work_arrangement, "isolation_by_work_arrangement.csv")
+
+# CSV para comparación del índice de bienestar por género e industria
+isolation_gender_summary <- df_mod %>%
+  group_by(Industry_Group, Gender) %>%
+  summarise(
+    mean_isolation = mean(Social_Isolation_Score, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  tidyr::pivot_wider(
+    names_from = Gender,
+    values_from = mean_isolation
+  )
+
+write_csv(
+  isolation_gender_summary,
+  "isolation_gender_summary"
+)
+
+```
+
+# Comentarios sobre los CSVs creados.
+
+Se espera que hacer distintos conjuntos agregados de datos y con formato largo va a permitirme adaptar la estructura de la información a cada tipo de visualización, mejorando rendimiento y claridad analítica sin alterar la información original. De todas formas, y como se comentó en el PDF de la PR1, si es necesario se realizarán más cambios y se reajustará lo necesario (en Infogram donde se podrá ver el resultado final) para visualizar la información con el objetivo que tengamos, y se comentarán en el vídeo dichos cambios.
